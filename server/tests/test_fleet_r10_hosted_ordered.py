@@ -118,3 +118,23 @@ class HostedOrderedTests(unittest.TestCase):
     def test_normal_dispatch_has_no_standing_input(self):
         self.tick(True)
         self.assertNotIn("standing_mission",self.payloads[1]["inputs"])
+
+    def test_diagnostic_never_writes(self):
+        phases = []
+        result = ordered.advance(self,None,issue=7,run_id=42,control_sha=HEAD,
+            pin=self.pin,enabled=False,clock=lambda:NOW,verify=self.verify,
+            trace=phases.append,diagnose=True)
+        self.assertEqual(result["state"],"READ_ONLY_DIAGNOSTIC_PASSED")
+        self.assertEqual(self.posts,[])
+        self.assertEqual(phases[-1],"DIAGNOSTIC_COMPLETE")
+        with self.assertRaisesRegex(r1.Held,"ORDERED_DIAGNOSTIC_MUST_BE_READ_ONLY"):
+            ordered.advance(self,None,issue=7,run_id=42,control_sha=HEAD,
+                pin=self.pin,enabled=True,clock=lambda:NOW,diagnose=True)
+        self.assertEqual(self.posts,[])
+
+    def test_diagnostic_does_not_leak_exception_text(self):
+        self.assertEqual(ordered.safe_reason(
+            ordered.bridge.artifacts.CloudReviewHeld("SIGNED_ARTIFACT_HOST_NOT_ALLOWLISTED")),
+            "SIGNED_ARTIFACT_HOST_NOT_ALLOWLISTED")
+        self.assertEqual(ordered.safe_reason(ValueError("secret input")),"INPUT_VALUE_INVALID")
+        self.assertEqual(ordered.safe_reason(r1.Held("signed url?token=secret")),"HELD_UNCLASSIFIED")

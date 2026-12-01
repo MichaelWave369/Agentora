@@ -52,7 +52,10 @@ def read_indexes(client, issue, pin, steps):
 
 
 def advance(client, api, *, issue, run_id, control_sha, pin, enabled=False,
-            clock=None, verify=None, standing=False):
+            clock=None, verify=None, standing=False, trace=None, diagnose=False):
+    trace = trace or (lambda _: None)
+    if diagnose:
+        r1.need(not enabled, "ORDERED_DIAGNOSTIC_MUST_BE_READ_ONLY")
     clock = clock or (lambda: datetime.now(timezone.utc))
 
     def recheck():
@@ -62,9 +65,12 @@ def advance(client, api, *, issue, run_id, control_sha, pin, enabled=False,
         r1.need(scope_contract.scope_digest(scope) == pin, "GRANT_SCOPE_CHANGED")
         return scope
 
+    trace("LIVE_GRANT")
     scope = recheck()
+    trace("GRANT_JOB_AND_ARTIFACT_PROVENANCE")
     authority.grant_provenance(api,scope,run_id,control_sha,
         download=lambda aid: bridge.artifacts.download_artifact(aid,client.token))
+    trace("ISSUE_INDEX")
     indexes = read_indexes(client, issue, pin, len(scope["steps"]))
     if verify is None:
         verify = lambda c,t,r: authority.ordered_completed_result(c,t,r,api=api,pin=pin,
@@ -73,8 +79,10 @@ def advance(client, api, *, issue, run_id, control_sha, pin, enabled=False,
     head = scope["initial_source_sha"]
     seen_runs = set()
     for index, step in enumerate(scope["steps"]):
+        trace("STEP_SOURCE_READ")
         path = step["edit"]["path"]
         source = gh.source_files(api, {"source_sha":head,"allowed_paths":[path]})[path]
+        trace("STEP_COMPILE")
         task = scope_contract.compile_next(scope, pinned_digest=pin,
             current_head=head, verified_prior=history, original_text=source, now=clock())
         task_sha = r1.task_digest(task)
@@ -82,7 +90,18 @@ def advance(client, api, *, issue, run_id, control_sha, pin, enabled=False,
         later = any(i > index for i, _ in indexes)
         if not fence:
             r1.need(link is None and not later, "ORDERED_HOSTED_INDEX_GAP")
+            trace("MAIN_SOURCE")
             r1.need(gh.main_head(api) == head, "MISSION_SOURCE_DRIFT")
+            if diagnose:
+                trace("OWNER_ENVIRONMENT")
+                gh.owner_environment(api)
+                trace("RULESET_READ")
+                gh.rules(api)
+                trace("FINAL_GRANT_READ")
+                recheck()
+                trace("DIAGNOSTIC_COMPLETE")
+                return {"state":"READ_ONLY_DIAGNOSTIC_PASSED","step":index,
+                        "task_sha256":task_sha,"dispatch_authority":False}
             if not enabled:
                 return {"state":"ELIGIBLE_NOT_DISPATCHED","step":index,"task_sha256":task_sha}
             gh.owner_environment(api)
@@ -143,7 +162,36 @@ def advance(client, api, *, issue, run_id, control_sha, pin, enabled=False,
             "verified_complete":False}
 
 
-def main():
+def safe_reason(exc):
+    # Fixed diagnostic codes are generated inside our trusted verifiers.
+    # Never print arbitrary exceptions, signed URLs, raw API bodies or tokens.
+    if isinstance(exc,(r1.Held,hosted.Held,bridge.artifacts.CloudReviewHeld)):
+        code = str(exc)
+        if re.fullmatch(r"[A-Z][A-Z0-9_]{1,99}",code):
+            return code
+        return "HELD_UNCLASSIFIED"
+    return {
+        ValueError:"INPUT_VALUE_INVALID",
+        TypeError:"INPUT_TYPE_INVALID",
+        KeyError:"INPUT_KEY_MISSING",
+        AttributeError:"INPUT_ATTRIBUTE_MISSING",
+        OSError:"IO_UNAVAILABLE",
+    }.get(type(exc),"INPUT_OR_API_UNAVAILABLE")
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv not in ([],["--diagnose"]):
+        print("ORDERED_HOSTED_HELD INVALID_ARGUMENTS",file=sys.stderr)
+        return 3
+    diagnose = argv == ["--diagnose"]
+    phase = "CONFIGURATION"
+
+    def trace(value):
+        nonlocal phase
+        phase = value
+        print("ORDERED_HOSTED_PHASE "+value,flush=True)
+
     try:
         token = os.environ["GITHUB_TOKEN"]
         result = advance(hosted.GitHubAPI(token),gh.GitHub(token),
@@ -151,14 +199,14 @@ def main():
             run_id=int(os.environ["ORDERED_GRANT_RUN"]),
             control_sha=os.environ["ORDERED_CONTROL_SHA"],
             pin=os.environ["ORDERED_SCOPE_SHA256"],
-            enabled=os.getenv("ORDERED_ENABLED") == "true",
-            standing=os.getenv("ORDERED_STANDING_ENABLED") == "true")
+            enabled=not diagnose and os.getenv("ORDERED_ENABLED") == "true",
+            standing=not diagnose and os.getenv("ORDERED_STANDING_ENABLED") == "true",
+            trace=trace,diagnose=diagnose)
         print(json.dumps(result,sort_keys=True))
         return 3 if result["state"].startswith("HELD") else 0
     except (r1.Held, hosted.Held, bridge.artifacts.CloudReviewHeld,
             ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
-        reason = str(exc) if isinstance(exc,(r1.Held,hosted.Held)) else "INPUT_OR_API_UNAVAILABLE"
-        print("ORDERED_HOSTED_HELD "+re.sub(r"[^A-Z0-9_]","_",reason)[:100],file=sys.stderr)
+        print("ORDERED_HOSTED_HELD phase="+phase+" reason="+safe_reason(exc),file=sys.stderr)
         return 3
 
 

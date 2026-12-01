@@ -6,6 +6,11 @@ on:
   schedule:
     - cron: '13,43 * * * *'
   workflow_dispatch:
+    inputs:
+      diagnostic_only:
+        description: "Read-only ordered mission diagnostic (no dispatch or writes)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,7 +25,7 @@ concurrency:
 
 jobs:
   hosted-docs:
-    if: github.repository == 'MichaelWave369/Agentora' && github.ref == 'refs/heads/main'
+    if: github.repository == 'MichaelWave369/Agentora' && github.ref == 'refs/heads/main' && inputs.diagnostic_only != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -66,3 +71,27 @@ jobs:
           else
             PYTHONPATH=scripts:server python3 scripts/fleet_r10_hosted_reconcile.py
           fi
+
+  ordered-diagnostic:
+    if: github.repository == 'MichaelWave369/Agentora' && github.event_name == 'workflow_dispatch' && github.actor_id == '247459237' && inputs.diagnostic_only == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      issues: read
+      checks: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Trace original grant and frozen scope without writes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ORDERED_ISSUE: ${{ vars.AGENTORA_ORDERED_MISSION_ISSUE }}
+          ORDERED_GRANT_RUN: ${{ vars.AGENTORA_ORDERED_MISSION_GRANT_RUN }}
+          ORDERED_CONTROL_SHA: ${{ vars.AGENTORA_ORDERED_MISSION_CONTROL_SHA }}
+          ORDERED_SCOPE_SHA256: ${{ vars.AGENTORA_ORDERED_MISSION_SCOPE_SHA256 }}
+        run: PYTHONPATH=scripts:server python3 scripts/fleet_r10_hosted_ordered.py --diagnose
