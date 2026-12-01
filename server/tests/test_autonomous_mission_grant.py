@@ -9,8 +9,29 @@ import autonomous_mission_grant as grant
 import autonomous_mission_scope as mission
 import autonomous_turn_contract as r1
 import autonomous_turn_github as gh
-from test_autonomous_mission_scope import fixture, NOW, HEAD
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+
+NOW = datetime(2026, 11, 30, 12, tzinfo=timezone.utc)
+HEAD, MERGE = "a"*40, "b"*40
+TEXT = "# Guide\nOld sentence.\n"
+
+
+def fixture():
+    return {
+        "schema": mission.SCHEMA, "mission_id": "docs-mission-test",
+        "repository": r1.REPO, "repository_id": r1.REPO_ID,
+        "initial_source_sha": HEAD,
+        "created_utc": (NOW-timedelta(minutes=1)).isoformat(),
+        "expires_utc": (NOW+timedelta(hours=4)).isoformat(),
+        "steps": [
+            {"edit": {"path": "docs/" + name + ".md",
+                      "before_sha256": r1.digest(TEXT.encode()),
+                      "old": "Old sentence.", "new": "Clearer sentence."},
+             "max_changed_lines": 4, "max_patch_bytes": 1000}
+            for name in ("one", "two", "three")
+        ],
+    }
+
 
 
 class GrantTest(unittest.TestCase):
