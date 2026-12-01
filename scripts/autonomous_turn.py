@@ -177,6 +177,10 @@ def main():
             return 0
         api = GitHub(os.environ["GH_TOKEN"], audit_path=directory/"network-audit.jsonl")
         run_id, control_sha = int(os.environ["GITHUB_RUN_ID"]), os.environ["GITHUB_SHA"]
+        authorize = authority
+        if args.stage != "plan" and os.getenv("STANDING_MODE") == "true":
+            from autonomous_mission_authority import stage_authority
+            authorize = stage_authority
         if args.stage == "plan":
             identity(api)
             need(main_head(api) == task["source_sha"], "SOURCE_DRIFT")
@@ -193,14 +197,14 @@ def main():
                 Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(summary)
             write(directory/"task.json", task)
         elif args.stage == "authorize":
-            write(directory/"authorization.json", authority(api, task, run_id, control_sha))
+            write(directory/"authorization.json", authorize(api, task, run_id, control_sha))
         else:
             expected_bundle = os.environ["EXPECTED_BUNDLE_SHA256"]
             need(bundle_digest(directory) == expected_bundle, "WORKER_BUNDLE_DIGEST_MISMATCH")
             value, isolated = read(directory/"proposal.json"), read(directory/"sandbox.json")
             need(value.get("attempt") == args.attempt, "PROPOSAL_ATTEMPT_MISMATCH")
             if args.stage == "publish":
-                result = publish(api, task, value, isolated, run_id, control_sha, args.previous_head or None)
+                result = publish(api, task, value, isolated, run_id, control_sha, args.previous_head or None, authorize=authorize)
                 write(directory/"published.json", result)
                 output("head_sha", result["head_sha"])
                 output("pr_number", result["pr_number"])
@@ -209,12 +213,12 @@ def main():
                 published = read(directory/"published.json")
                 need(digest(canonical(published)) == os.environ["EXPECTED_PUBLISHED_SHA256"], "PUBLISH_RECEIPT_DIGEST_MISMATCH")
                 if args.stage == "observe":
-                    result = observe(api, task, published, value, run_id, control_sha)
+                    result = observe(api, task, published, value, run_id, control_sha, authorize=authorize)
                     write(directory/"observation.json", result)
                     output("state", result["state"])
                     output("observation_sha256", digest(canonical(result)))
                 else:
-                    result = finish(api, task, published, value, isolated, run_id, control_sha)
+                    result = finish(api, task, published, value, isolated, run_id, control_sha, authorize=authorize)
                     write(directory/"turn-receipt.json", result)
                     return_receipt(api, task, result)
                     output("state", result["state"])

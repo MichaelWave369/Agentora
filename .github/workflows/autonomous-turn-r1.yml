@@ -10,12 +10,19 @@ on:
         description: "Bounded task JSON exported by PhiMada (data, never shell)"
         required: true
         type: string
+      standing_mission:
+        description: "Use explicitly enabled protected standing mission grant"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
   actions: read
   checks: read
   pull-requests: read
+  issues: read
+  deployments: read
 
 # One fixed repository. R0.4 local SQLite leases are deliberately not mistaken
 # for distributed locks across hosted runners.
@@ -59,6 +66,7 @@ jobs:
 
   owner-authorization:
     needs: plan
+    if: inputs.standing_mission != true
     runs-on: ubuntu-latest
     timeout-minutes: 3
     # Configure exactly MichaelWave369 as required reviewer. No automation in
@@ -84,19 +92,59 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  standing-authorization:
+    needs: plan
+    if: github.event_name == 'workflow_dispatch' && inputs.standing_mission == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TASK_JSON: ${{ needs.plan.outputs.task_json }}
+          STANDING_MODE: 'true'
+          STANDING_READ_TOKEN: ${{ github.token }}
+          ORDERED_STANDING_ENABLED: ${{ vars.AGENTORA_ORDERED_STANDING_ENABLED }}
+          ORDERED_ENABLED: ${{ vars.AGENTORA_ORDERED_MISSION_ENABLED }}
+          ORDERED_ISSUE: ${{ vars.AGENTORA_ORDERED_MISSION_ISSUE }}
+          ORDERED_GRANT_RUN: ${{ vars.AGENTORA_ORDERED_MISSION_GRANT_RUN }}
+          ORDERED_CONTROL_SHA: ${{ vars.AGENTORA_ORDERED_MISSION_CONTROL_SHA }}
+          ORDERED_SCOPE_SHA256: ${{ vars.AGENTORA_ORDERED_MISSION_SCOPE_SHA256 }}
+        run: python3 scripts/autonomous_turn.py authorize
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: autonomous-authorization-${{ github.run_id }}
+          path: |
+            turn-control/authorization.json
+            turn-control/network-audit.jsonl
+            turn-control/hold.json
+          if-no-files-found: warn
+          retention-days: 30
+
   attempt-0:
-    needs: [plan, owner-authorization]
+    needs: [plan, owner-authorization, standing-authorization]
+    if: >-
+      always() && !cancelled() && needs.plan.result == 'success' &&
+      ((inputs.standing_mission == true && needs.standing-authorization.result == 'success' &&
+        needs.owner-authorization.result == 'skipped') ||
+       (inputs.standing_mission != true && needs.owner-authorization.result == 'success' &&
+        needs.standing-authorization.result == 'skipped'))
     uses: ./.github/workflows/autonomous-turn-attempt.yml
     with:
       task_json: ${{ needs.plan.outputs.task_json }}
       source_sha: ${{ needs.plan.outputs.source_sha }}
       attempt: 0
+      standing_mission: ${{ inputs.standing_mission == true }}
     secrets:
       publisher_key: ${{ secrets.AUTONOMOUS_PUBLISH_APP_KEY }}
 
   attempt-1:
     needs: [plan, attempt-0]
-    if: needs.attempt-0.outputs.state == 'CI_FAILED'
+    if: inputs.standing_mission != true && needs.attempt-0.outputs.state == 'CI_FAILED'
     uses: ./.github/workflows/autonomous-turn-attempt.yml
     with:
       task_json: ${{ needs.plan.outputs.task_json }}
@@ -109,7 +157,7 @@ jobs:
 
   attempt-2:
     needs: [plan, attempt-1]
-    if: needs.attempt-1.outputs.state == 'CI_FAILED'
+    if: inputs.standing_mission != true && needs.attempt-1.outputs.state == 'CI_FAILED'
     uses: ./.github/workflows/autonomous-turn-attempt.yml
     with:
       task_json: ${{ needs.plan.outputs.task_json }}
@@ -134,6 +182,8 @@ jobs:
       pull-requests: write
       actions: read
       checks: write
+      issues: read
+      deployments: read
     env:
       TASK_JSON: ${{ needs.plan.outputs.task_json }}
       EXPECTED_BUNDLE_SHA256: ${{ needs.attempt-2.outputs.bundle_sha256 || needs.attempt-1.outputs.bundle_sha256 || needs.attempt-0.outputs.bundle_sha256 }}
@@ -155,6 +205,14 @@ jobs:
       - name: Independently revalidate owner, exact diff, CI and GitHub policy
         env:
           GH_TOKEN: ${{ github.token }}
+          STANDING_MODE: ${{ inputs.standing_mission && 'true' || 'false' }}
+          STANDING_READ_TOKEN: ${{ github.token }}
+          ORDERED_STANDING_ENABLED: ${{ vars.AGENTORA_ORDERED_STANDING_ENABLED }}
+          ORDERED_ENABLED: ${{ vars.AGENTORA_ORDERED_MISSION_ENABLED }}
+          ORDERED_ISSUE: ${{ vars.AGENTORA_ORDERED_MISSION_ISSUE }}
+          ORDERED_GRANT_RUN: ${{ vars.AGENTORA_ORDERED_MISSION_GRANT_RUN }}
+          ORDERED_CONTROL_SHA: ${{ vars.AGENTORA_ORDERED_MISSION_CONTROL_SHA }}
+          ORDERED_SCOPE_SHA256: ${{ vars.AGENTORA_ORDERED_MISSION_SCOPE_SHA256 }}
         run: python3 scripts/autonomous_turn.py finish --attempt "$FINAL_ATTEMPT"
       - name: Retain verified result or explicit hold
         if: always()

@@ -27,7 +27,7 @@ class HostedOrderedTests(unittest.TestCase):
                 "new":"New sentence."},"max_changed_lines":4,"max_patch_bytes":1000}
                 for name in ("one","two")]}
         self.pin = scope_contract.scope_digest(self.scope)
-        self.comments, self.posts = [], []
+        self.comments, self.posts, self.payloads = [], [], []
         self.head = HEAD
         self.merged = False
         for target,name,value in (
@@ -49,6 +49,7 @@ class HostedOrderedTests(unittest.TestCase):
         if payload is None:
             return list(self.comments)
         self.posts.append(path)
+        self.payloads.append(payload)
         if path.endswith("/comments"):
             self.comments.append({"user":{"id":ordered.hosted.BOT_ID,
                 "login":"github-actions[bot]"},"body":payload["body"]})
@@ -64,9 +65,9 @@ class HostedOrderedTests(unittest.TestCase):
             return None
         return {"pr_number":1,"merge_sha":MERGE,"ci_status":"PASSED"}
 
-    def tick(self,enabled=False):
+    def tick(self,enabled=False,standing=False):
         return ordered.advance(self,None,issue=7,run_id=42,control_sha=HEAD,
-            pin=self.pin,enabled=enabled,clock=lambda:NOW,verify=self.verify)
+            pin=self.pin,enabled=enabled,clock=lambda:NOW,verify=self.verify,standing=standing)
 
     def test_dry_run_then_one_dispatch_then_pending(self):
         self.assertEqual(self.tick()["state"],"ELIGIBLE_NOT_DISPATCHED")
@@ -108,3 +109,12 @@ class HostedOrderedTests(unittest.TestCase):
         with self.assertRaisesRegex(r1.Held,"ORDERED_HOSTED_INDEX_DUPLICATE"):
             self.tick(True)
         self.assertEqual(len(self.posts),3)
+
+    def test_standing_dispatch_is_explicit(self):
+        result = self.tick(True,standing=True)
+        self.assertEqual(result["state"],"DISPATCHED_STANDING_GRANT")
+        self.assertEqual(self.payloads[1]["inputs"]["standing_mission"],"true")
+
+    def test_normal_dispatch_has_no_standing_input(self):
+        self.tick(True)
+        self.assertNotIn("standing_mission",self.payloads[1]["inputs"])

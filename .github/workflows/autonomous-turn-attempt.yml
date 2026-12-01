@@ -12,6 +12,9 @@ on:
       attempt:
         required: true
         type: number
+      standing_mission:
+        default: false
+        type: boolean
       previous_head:
         default: ''
         type: string
@@ -38,6 +41,8 @@ permissions:
   actions: read
   checks: read
   pull-requests: read
+  issues: read
+  deployments: read
 
 jobs:
   worker:
@@ -126,6 +131,14 @@ jobs:
       - id: publish
         env:
           GH_TOKEN: ${{ steps.publisher-token.outputs.token }}
+          STANDING_MODE: ${{ inputs.standing_mission && 'true' || 'false' }}
+          STANDING_READ_TOKEN: ${{ github.token }}
+          ORDERED_STANDING_ENABLED: ${{ vars.AGENTORA_ORDERED_STANDING_ENABLED }}
+          ORDERED_ENABLED: ${{ vars.AGENTORA_ORDERED_MISSION_ENABLED }}
+          ORDERED_ISSUE: ${{ vars.AGENTORA_ORDERED_MISSION_ISSUE }}
+          ORDERED_GRANT_RUN: ${{ vars.AGENTORA_ORDERED_MISSION_GRANT_RUN }}
+          ORDERED_CONTROL_SHA: ${{ vars.AGENTORA_ORDERED_MISSION_CONTROL_SHA }}
+          ORDERED_SCOPE_SHA256: ${{ vars.AGENTORA_ORDERED_MISSION_SCOPE_SHA256 }}
           TASK_JSON: ${{ inputs.task_json }}
           EXPECTED_BUNDLE_SHA256: ${{ needs.worker.outputs.bundle_sha256 }}
           PREVIOUS_HEAD: ${{ inputs.previous_head }}
@@ -167,6 +180,14 @@ jobs:
       - id: observe
         env:
           GH_TOKEN: ${{ github.token }}
+          STANDING_MODE: ${{ inputs.standing_mission && 'true' || 'false' }}
+          STANDING_READ_TOKEN: ${{ github.token }}
+          ORDERED_STANDING_ENABLED: ${{ vars.AGENTORA_ORDERED_STANDING_ENABLED }}
+          ORDERED_ENABLED: ${{ vars.AGENTORA_ORDERED_MISSION_ENABLED }}
+          ORDERED_ISSUE: ${{ vars.AGENTORA_ORDERED_MISSION_ISSUE }}
+          ORDERED_GRANT_RUN: ${{ vars.AGENTORA_ORDERED_MISSION_GRANT_RUN }}
+          ORDERED_CONTROL_SHA: ${{ vars.AGENTORA_ORDERED_MISSION_CONTROL_SHA }}
+          ORDERED_SCOPE_SHA256: ${{ vars.AGENTORA_ORDERED_MISSION_SCOPE_SHA256 }}
           TASK_JSON: ${{ inputs.task_json }}
           EXPECTED_BUNDLE_SHA256: ${{ needs.worker.outputs.bundle_sha256 }}
           EXPECTED_PUBLISHED_SHA256: ${{ needs.publish.outputs.published_sha256 }}

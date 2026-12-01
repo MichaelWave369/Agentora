@@ -36,6 +36,7 @@ jobs:
           ORDERED_CONTROL_SHA: ${{ vars.AGENTORA_ORDERED_MISSION_CONTROL_SHA }}
           ORDERED_SCOPE_SHA256: ${{ vars.AGENTORA_ORDERED_MISSION_SCOPE_SHA256 }}
           ORDERED_ENABLED: ${{ vars.AGENTORA_ORDERED_MISSION_ENABLED }}
+          ORDERED_STANDING_ENABLED: ${{ vars.AGENTORA_ORDERED_STANDING_ENABLED }}
         run: PYTHONPATH=scripts:server python3 scripts/fleet_r10_hosted_ordered.py
       - name: Scan owner-authored public R10 docs requests
         if: vars.AGENTORA_ORDERED_MISSION_ISSUE == ''
