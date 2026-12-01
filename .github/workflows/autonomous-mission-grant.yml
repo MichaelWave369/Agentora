@@ -1,0 +1,56 @@
+name: Autonomous mission grant (observation only)
+on:
+  workflow_dispatch:
+    inputs:
+      mission_issue:
+        description: "Owner-authored mission issue number"
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: read
+  issues: read
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main' && github.actor_id == '247459237'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      scope_digest: ${{ steps.plan.outputs.scope_digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MISSION_ISSUE: ${{ inputs.mission_issue }}
+        run: python3 scripts/autonomous_mission_grant.py plan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mission-scope-${{ github.run_id }}
+          path: mission-scope.json
+          if-no-files-found: error
+          retention-days: 7
+  owner-authorization:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment: autonomous-turn-owner
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          MISSION_ISSUE: ${{ inputs.mission_issue }}
+          SCOPE_DIGEST: ${{ needs.plan.outputs.scope_digest }}
+        run: python3 scripts/autonomous_mission_grant.py observe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mission-grant-observation-${{ github.run_id }}
+          path: mission-grant-observation.json
+          if-no-files-found: error
+          retention-days: 7
