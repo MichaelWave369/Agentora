@@ -32,6 +32,7 @@ class HostedOrderedTests(unittest.TestCase):
         self.merged = False
         for target,name,value in (
             (ordered.grant,"verify_grant",None),(ordered.grant,"read_scope",self.scope),
+            (ordered.authority,"grant_provenance",None),
             (ordered.gh,"owner_environment",None),(ordered.gh,"rules",None),
             (ordered.gh,"source_files",None),(ordered.gh,"main_head",None)):
             p = patch.object(target,name,return_value=value)
