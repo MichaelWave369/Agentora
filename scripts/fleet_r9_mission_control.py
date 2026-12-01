@@ -136,7 +136,7 @@ class MissionControl:
                 )""")
 
     def enqueue(self, mission_id, kind, intake, *, confirmation, now=None,
-                now_ms=None, event_binding=None, r1_task=None):
+                now_ms=None, event_binding=None, r1_task=None, _admission_hook=None):
         need(type(mission_id) is str and IDENT.fullmatch(mission_id) is not None,
              "MISSION_ID_INVALID")
         need(confirmation == CONFIRM, "OPERATOR_ENQUEUE_CONFIRMATION_REQUIRED")
@@ -181,6 +181,7 @@ class MissionControl:
                          prior_event["intake_digest"] == info["request_sha256"] and
                          prior_event["kind"] == kind,
                          "EVENT_REPLAY_CONFLICT")
+                    need(_admission_hook is None, "ORDERED_EVENT_ALREADY_CONSUMED")
                     return {"schema": R10_SCHEMA,
                             "state": "EVENT_ALREADY_QUEUED_NO_NEW_MISSION",
                             "mission_id": mission_id,
@@ -219,6 +220,10 @@ class MissionControl:
                     (mission_id,task_id,task_json,expires_utc,state)
                     VALUES (?,?,?,?,'REQUESTED')""", (mission_id, r1_task["task_id"],
                     r1.canonical(r1_task).decode(), r1_task["expires_utc"]))
+            # Trusted in-process adapter only; any exception rolls back all rows.
+            if _admission_hook is not None:
+                need(kind == KIND_R1, "ORDERED_HOOK_REQUIRES_R1")
+                _admission_hook(db, mission_id)
         return {"schema": SCHEMA, "state": "QUEUED_LOCAL_ONLY",
                 "mission_id": mission_id, "steward_key": identity["steward_key"],
                 "source_scan_id": identity["source_scan_id"],
@@ -226,7 +231,7 @@ class MissionControl:
                 "dispatch_authorized": False, "merge_authorized": False}
 
     def enqueue_observed(self, observation, event_id, intake, *,
-                         confirmation, now=None, now_ms=None, r1_task=None):
+                         confirmation, now=None, now_ms=None, r1_task=None, _admission_hook=None):
         """Bind a current RepoNerve event to a queued mission without dispatch."""
         now = _now(now)
         need(type(observation) is dict and
@@ -257,7 +262,7 @@ class MissionControl:
         mission_id = f"r10-e{event_id}-gh{info['repository_id']}"
         result = self.enqueue(mission_id, KIND_AUDIT if r1_task is None else KIND_R1, intake,
             confirmation=confirmation, now=now, now_ms=now_ms,
-            r1_task=r1_task,
+            r1_task=r1_task, _admission_hook=_admission_hook,
             event_binding={"event_id": event_id,
                            "source_scan_id": validated["scan_id"],
                            "payload_digest": fingerprint,

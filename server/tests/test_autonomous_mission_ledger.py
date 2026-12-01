@@ -109,3 +109,70 @@ class OrderedLedgerTest(unittest.TestCase):
             self.ledger.link_admitted(self.pin,"existing-r9-one")
         with self.control.leases._connection() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM r10_ordered_steps").fetchone()[0],0)
+
+    def observation(self, scan=1, event=42):
+        return {"schema":"phireponerve.agentora.public-observations.v1",
+            "owner":"MichaelWave369","scope":"public_only",
+            "source":"PHIREPONERVE_LOCAL_R1","source_scan_id":scan,
+            "observed_at":NOW.isoformat(),"public_repo_count":1,
+            "repositories":[{"github_id":r1.REPO_ID,"full_name":r1.REPO,
+                "archived":False,"source_only":True,"verified_complete":False}],
+            "recent_events":[{"id":event,"github_id":r1.REPO_ID,
+                "full_name":r1.REPO,"event_type":"first_observed",
+                "observed_at":NOW.isoformat()}],
+            "source_only":True,"dispatch_authorized":False,
+            "merge_authorized":False,"verified_complete":False}
+
+    def use_real_registry(self):
+        registry = r9.StewardRegistry(self.path.parent/"stewards.db")
+        self.control = r9.MissionControl(registry, LeaseLedger(self.path))
+        self.ledger = ordered.OrderedMissionLedger(self.control,self.api,clock=lambda:NOW)
+        obs = self.observation()
+        registry.ingest(obs,now=NOW)
+        return obs
+
+    def test_atomic_advance_and_wait_after_restart(self):
+        obs = self.use_real_registry()
+        def no_download(_):
+            self.fail("No prior merge artifact exists on step one")
+        result = self.ledger.advance_once(self.pin,obs,42,download=no_download)
+        self.assertEqual(result["ordered_step_index"],0)
+        self.assertFalse(result["dispatch_authority"])
+        self.assertFalse(result["merge_authority"])
+        self.ledger = ordered.OrderedMissionLedger(self.control,self.api,clock=lambda:NOW)
+        waiting = self.ledger.advance_once(self.pin,obs,42,download=no_download)
+        self.assertEqual(waiting["state"],"WAITING_FOR_EXISTING_R1")
+        self.assertEqual(waiting["mission_id"],result["mission_id"])
+        with self.control.leases._connection() as db:
+            for table in ("r9_missions","r10_r1_turns","r10_event_links","r10_ordered_steps"):
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM "+table).fetchone()[0],1)
+
+    def test_atomic_rollback_on_link_failure(self):
+        import sqlite3
+        obs = self.use_real_registry()
+        with self.control.leases._transaction() as db:
+            db.execute("""CREATE TRIGGER reject_ordered_link BEFORE INSERT ON r10_ordered_steps
+                BEGIN SELECT RAISE(ABORT, 'synthetic link failure'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.ledger.advance_once(self.pin,obs,42,download=lambda _: b"")
+        with self.control.leases._connection() as db:
+            for table in ("r9_missions","r10_r1_turns","r10_event_links","r10_ordered_steps"):
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM "+table).fetchone()[0],0)
+
+    def test_local_merged_alone_cannot_advance(self):
+        obs = self.use_real_registry()
+        result = self.ledger.advance_once(self.pin,obs,42,download=lambda _: b"")
+        with self.control.leases._transaction() as db:
+            db.execute("""UPDATE r10_r1_turns SET state='MERGED',run_id=11,
+                origin='workflow_dispatch',pr_number=12,tested_sha=?,merge_sha=?,ci_status='PASSED'
+                WHERE mission_id=?""",("c"*40,MERGE,result["mission_id"]))
+            db.execute("UPDATE r9_missions SET state='R1_MERGED' WHERE mission_id=?",
+                       (result["mission_id"],))
+        self.head = MERGE
+        with patch.object(self.ledger,"_verify_prior_merges",
+                          side_effect=r1.Held("ORDERED_PRIOR_MERGE_NOT_CORROBORATED")) as readback:
+            with self.assertRaisesRegex(r1.Held,"ORDERED_PRIOR_MERGE_NOT_CORROBORATED"):
+                self.ledger.advance_once(self.pin,obs,42,download=lambda _: b"")
+            readback.assert_called_once()
+        with self.control.leases._connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM r10_ordered_steps").fetchone()[0],1)
