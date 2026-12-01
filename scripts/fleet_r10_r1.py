@@ -125,7 +125,7 @@ def job_records(api, run_id, task):
     jobs = {}
     for row in rows:
         name = row.get("name")
-        if name not in JOB_NAMES:
+        if name not in JOB_NAMES | {"standing-authorization"}:
             continue
         need(name not in jobs and row.get("run_id") == run_id and
              row.get("run_attempt") == 1 and row.get("head_sha") == task["source_sha"] and

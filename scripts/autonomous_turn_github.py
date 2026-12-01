@@ -375,8 +375,9 @@ def verify_repair(api, task, value, previous_head, originals):
         need(rule["log_contains"] in api.log_tail(job_id), "REPAIR_LOG_SIGNATURE_CHANGED")
 
 
-def publish(api, task, value, sandbox, run_id, control_sha, previous_head=None):
-    auth = authority(api, task, run_id, control_sha)
+def publish(api, task, value, sandbox, run_id, control_sha, previous_head=None, *, authorize=None):
+    authorize = authorize or authority
+    auth = authorize(api, task, run_id, control_sha)
     originals = source_files(api, task)
     verify_proposal(task, originals, value, value["attempt"])
     sandbox_valid(task, value, sandbox)
@@ -405,7 +406,7 @@ def publish(api, task, value, sandbox, run_id, control_sha, previous_head=None):
         head = commit["sha"]
         need(HEX40.fullmatch(head), "COMMIT_IDENTITY")
         # Revalidate authorization/expiry and source immediately before ref mutation.
-        authority(api, task, run_id, control_sha)
+        authorize(api, task, run_id, control_sha)
         need(main_head(api) == task["source_sha"], "SOURCE_DRIFT")
         if existing:
             api(BASE+"/git/refs/heads/"+branch, {"sha": head, "force": False}, method="PATCH")
@@ -419,6 +420,8 @@ def publish(api, task, value, sandbox, run_id, control_sha, previous_head=None):
     if prs:
         pr = api(BASE+f"/pulls/{prs[0]['number']}")
     else:
+        authorize(api, task, run_id, control_sha)
+        need(main_head(api) == task["source_sha"], "SOURCE_DRIFT")
         pr = api(BASE+"/pulls", {"title": "Autonomous R1: "+task["task_id"], "head": branch,
             "draft": task["merge_policy"] == "draft-review",
             "base": "main", "body": "One owner-approved bounded task.\n\nTask SHA-256: `"+
@@ -436,8 +439,9 @@ OBSERVE_MAX_POLLS = 96
 
 
 def observe(api, task, published, proposal, run_id, control_sha,
-            sleep=time.sleep, polls=OBSERVE_MAX_POLLS):
-    authority(api, task, run_id, control_sha)
+            sleep=time.sleep, polls=OBSERVE_MAX_POLLS, *, authorize=None):
+    authorize = authorize or authority
+    authorize(api, task, run_id, control_sha)
     head = published["head_sha"]
     need(published.get("task_sha256") == task_digest(task), "PUBLISHED_TASK_MISMATCH")
     result = {"task_sha256": task_digest(task), "head_sha": head,
@@ -450,6 +454,7 @@ def observe(api, task, published, proposal, run_id, control_sha,
         verify_pr(api, task, pr, proposal, run_id)
         checks = check_runs(api, head)
         if green(checks):
+            authorize(api, task, run_id, control_sha)
             return {**result, "state": "CI_PASSED", "checks": checks, "failures": []}
         failed = [r for r in checks if r["status"] == "completed" and
                   r["conclusion"] not in ("success", None)]
@@ -486,8 +491,9 @@ def rules(api):
     return details
 
 
-def finish(api, task, published, proposal, sandbox, run_id, control_sha):
-    auth = authority(api, task, run_id, control_sha)
+def finish(api, task, published, proposal, sandbox, run_id, control_sha, *, authorize=None):
+    authorize = authorize or authority
+    auth = authorize(api, task, run_id, control_sha)
     verify_proposal(task, source_files(api, task), proposal, proposal["attempt"])
     sandbox_valid(task, proposal, sandbox)
     number, head = published["pr_number"], published["head_sha"]
@@ -516,7 +522,7 @@ def finish(api, task, published, proposal, sandbox, run_id, control_sha):
                 return receipt(task, published, proposal, auth, checks,
                                "HELD_INDEPENDENT_CODE_REVIEW_REQUIRED", None, run_id)
         # Do not rely on an earlier checks/authorization/PR snapshot.
-        authority(api, task, run_id, control_sha)
+        authorize(api, task, run_id, control_sha)
         latest = api(BASE+f"/pulls/{number}")
         need(latest.get("head", {}).get("sha") == head and
              latest.get("mergeable") is True and latest.get("mergeable_state") == "clean",
@@ -531,6 +537,8 @@ def finish(api, task, published, proposal, sandbox, run_id, control_sha):
                     None, number, head, latest.get("user", {}).get("login"))
             except CodeHeld:
                 raise Held("INDEPENDENT_REVIEW_CHANGED") from None
+        authorize(api, task, run_id, control_sha)
+        need(main_head(api) == task["source_sha"], "SOURCE_DRIFT")
         response = api(BASE+f"/pulls/{number}/merge", {"sha": head, "merge_method": "squash"}, method="PUT")
         need(response.get("merged") is True and HEX40.fullmatch(response.get("sha", "")), "GITHUB_MERGE_NOT_CONFIRMED")
         decision = "EXACT_TASK_DOCS_SQUASH_MERGED" if task["merge_policy"] == "docs" else "EXACT_TASK_REVIEWED_CODE_SQUASH_MERGED"

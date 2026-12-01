@@ -52,7 +52,7 @@ def read_indexes(client, issue, pin, steps):
 
 
 def advance(client, api, *, issue, run_id, control_sha, pin, enabled=False,
-            clock=None, verify= reconcile.verified_result):
+            clock=None, verify=None, standing=False):
     clock = clock or (lambda: datetime.now(timezone.utc))
 
     def recheck():
@@ -66,6 +66,9 @@ def advance(client, api, *, issue, run_id, control_sha, pin, enabled=False,
     authority.grant_provenance(api,scope,run_id,control_sha,
         download=lambda aid: bridge.artifacts.download_artifact(aid,client.token))
     indexes = read_indexes(client, issue, pin, len(scope["steps"]))
+    if verify is None:
+        verify = lambda c,t,r: authority.ordered_completed_result(c,t,r,api=api,pin=pin,
+            download=lambda aid: bridge.artifacts.download_artifact(aid,client.token))
     history = []
     head = scope["initial_source_sha"]
     seen_runs = set()
@@ -100,9 +103,11 @@ def advance(client, api, *, issue, run_id, control_sha, pin, enabled=False,
             recheck()
             r1.validate(task,now=clock())
             r1.need(gh.main_head(api) == head, "MISSION_SOURCE_DRIFT")
+            inputs = {"task_json":r1.canonical(task).decode()}
+            if standing:
+                inputs["standing_mission"] = "true"
             response = client.request(hosted.DISPATCH,payload={
-                "ref":"main","return_run_details":True,
-                "inputs":{"task_json":r1.canonical(task).decode()}})
+                "ref":"main","return_run_details":True,"inputs":inputs})
             rid = response.get("workflow_run_id")
             r1.need(bridge.positive(rid) and rid not in seen_runs and
                 response.get("html_url") == f"{bridge.REPO_URL}/actions/runs/{rid}" and
@@ -112,7 +117,8 @@ def advance(client, api, *, issue, run_id, control_sha, pin, enabled=False,
             confirmed = client.request(f"/issues/{issue}/comments",payload={"body":body})
             r1.need(isinstance(confirmed,dict) and bridge.positive(confirmed.get("id")),
                     "ORDERED_HOSTED_RUN_LINK_UNCONFIRMED")
-            return {"state":"DISPATCHED_AWAITING_R1_OWNER_REVIEW","step":index,"run_id":rid}
+            return {"state":("DISPATCHED_STANDING_GRANT" if standing else
+                "DISPATCHED_AWAITING_R1_OWNER_REVIEW"),"step":index,"run_id":rid}
         r1.need(fence == (task_sha,None), "ORDERED_HOSTED_TASK_DIGEST")
         if link is None:
             r1.need(not later,"ORDERED_HOSTED_INDEX_GAP")
@@ -145,7 +151,8 @@ def main():
             run_id=int(os.environ["ORDERED_GRANT_RUN"]),
             control_sha=os.environ["ORDERED_CONTROL_SHA"],
             pin=os.environ["ORDERED_SCOPE_SHA256"],
-            enabled=os.getenv("ORDERED_ENABLED") == "true")
+            enabled=os.getenv("ORDERED_ENABLED") == "true",
+            standing=os.getenv("ORDERED_STANDING_ENABLED") == "true")
         print(json.dumps(result,sort_keys=True))
         return 3 if result["state"].startswith("HELD") else 0
     except (r1.Held, hosted.Held, bridge.artifacts.CloudReviewHeld,

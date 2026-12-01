@@ -2,6 +2,7 @@
 from copy import deepcopy
 from datetime import datetime,timedelta,timezone
 import io
+import os
 from pathlib import Path
 import sys
 import unittest
@@ -127,3 +128,22 @@ class StandingEvidenceTest(unittest.TestCase):
         auth.grant.verify_grant.side_effect = r1.Held("GRANT_REVOKED")
         with self.assertRaisesRegex(r1.Held,"GRANT_REVOKED"):
             self.active()
+
+    def test_stage_disabled_by_default_and_scope_mismatch(self):
+        with patch.dict(os.environ,{},clear=True):
+            with self.assertRaisesRegex(r1.Held,"STANDING_EXECUTION_DISABLED"):
+                auth.stage_authority(None,self.second,52,MERGE)
+        env = {"STANDING_MODE":"true","ORDERED_ENABLED":"true",
+               "ORDERED_STANDING_ENABLED":"true"}
+        with patch.dict(os.environ,env,clear=True),patch.object(r1,"validate"):
+            with self.assertRaisesRegex(r1.Held,"STANDING_CONFIGURATION_INVALID"):
+                auth.stage_authority(None,self.second,52,MERGE)
+
+    def test_stage_refuses_mismatched_pin_before_network(self):
+        env = {"STANDING_MODE":"true","ORDERED_ENABLED":"true",
+            "ORDERED_STANDING_ENABLED":"true","ORDERED_ISSUE":"7",
+            "ORDERED_GRANT_RUN":"42","ORDERED_CONTROL_SHA":HEAD,
+            "ORDERED_SCOPE_SHA256":"f"*64,"STANDING_READ_TOKEN":"synthetic"}
+        with patch.dict(os.environ,env,clear=True),patch.object(r1,"validate"):
+            with self.assertRaisesRegex(r1.Held,"STANDING_CONFIGURATION_SCOPE_MISMATCH"):
+                auth.stage_authority(None,self.second,52,MERGE)

@@ -6,6 +6,8 @@ future separately reviewed standing-grant execution lane.
 """
 from datetime import datetime, timezone
 import io
+import os
+import time
 import zipfile
 
 import autonomous_mission_grant as grant
@@ -143,7 +145,8 @@ def verify_active_task(client, api, task, active_run, *, issue, grant_run,
             return {"state":"STANDING_TASK_EVIDENCE_CORROBORATED_NOT_AUTHORIZED",
                 "issue":issue,"grant_run":grant_run,"run_id":rid,"step_index":index,
                 "task_sha256":digest,"scope_sha256":pin,"source_sha":head,
-                "grant_proof":proof,"dispatch_authority":False,"merge_authority":False}
+                "grant_proof":proof,"review_sha256":review.get("review_sha256"),
+                "dispatch_authority":False,"merge_authority":False}
         result = verify_prior(client,expected,rid)
         r1.need(isinstance(result,dict) and result.get("ci_status") == "PASSED"
                 and grant.positive(result.get("pr_number"))
@@ -156,3 +159,109 @@ def verify_active_task(client, api, task, active_run, *, issue, grant_run,
         history.append((index,head,merged))
         head = merged
     raise r1.Held("MISSION_ACTIVE_RUN_NOT_LINKED")
+
+
+def _hosted_run(run):
+    return run.get("event") == "workflow_dispatch" and all(
+        run.get(k,{}).get("id") == 41898282
+        and run.get(k,{}).get("type") == "Bot"
+        and run.get(k,{}).get("login") == "github-actions[bot]"
+        for k in ("actor","triggering_actor"))
+
+
+def ordered_completed_result(client, task, run_id, *, api, pin, download):
+    """Read back a completed exact task in an already verified ordered chain.
+
+    Caller MUST reconstruct the task and verify the original mission grant.
+    Never use this to authorize a new task, or in the generic R1 reconciler.
+    """
+    gh.identity(api)
+    r1.need(task["phimada_request_sha256"] == pin and task["merge_policy"] == "docs"
+            and task["max_repairs"] == 0, "STANDING_PRIOR_SCOPE")
+    run = api(f"{bridge.RUNS}/{run_id}")
+    gh.run_identity(run,task,run_id,task["source_sha"])
+    r1.need(_hosted_run(run),"STANDING_PRIOR_NOT_HOSTED")
+    if run.get("status") != "completed":
+        return None
+    r1.need(run.get("conclusion") == "success","STANDING_PRIOR_RUN_FAILED")
+    jobs = bridge.job_records(api,run_id,task)
+    r1.need(all(bridge.job_passed(jobs,name)
+                for name in bridge.JOB_NAMES-{"owner-authorization"}),
+            "STANDING_PRIOR_JOBS_NOT_GREEN")
+    owner_job = jobs.get("owner-authorization",{})
+    standing_job = jobs.get("standing-authorization",{})
+    if bridge.job_passed(jobs,"standing-authorization"):
+        r1.need(owner_job.get("status") == "completed"
+                and owner_job.get("conclusion") == "skipped","STANDING_PRIOR_MODE_AMBIGUOUS")
+        approved = standing_job
+    else:
+        r1.need(bridge.job_passed(jobs,"owner-authorization")
+                and (not standing_job or (standing_job.get("status") == "completed"
+                    and standing_job.get("conclusion") == "skipped")),
+                "STANDING_PRIOR_APPROVAL_REQUIRED")
+        gh.original_owner_review(api,task,run_id,task["source_sha"])
+        approved = owner_job
+    stamp = r1.instant(approved.get("completed_at"))
+    r1.need(r1.instant(task["created_utc"]) <= stamp < r1.instant(task["expires_utc"]),
+            "STANDING_PRIOR_APPROVAL_WINDOW")
+    bridge.frozen_plan(api,download,task,run_id)
+    result,state,reason = bridge.independent_result(api,task,run_id,jobs)
+    r1.need(state == "MERGED" and reason is None and result.get("ci_status") == "PASSED",
+            "STANDING_PRIOR_MERGE_NOT_VERIFIED")
+    return result
+
+
+def stage_authority(_write_api,task,run_id,control_sha):
+    """Trusted workflow adapter. No fallback to ordinary owner review.
+
+    Workflow vars are configuration, not proof. All grant, task, run and
+    prior-merge evidence is re-read on every call using a separate read token.
+    """
+    import fleet_r10_hosted_dispatch as transport
+    import fleet_r10_hosted_ordered as hosted
+    r1.need(os.getenv("STANDING_MODE") == "true"
+            and os.getenv("ORDERED_STANDING_ENABLED") == "true"
+            and os.getenv("ORDERED_ENABLED") == "true","STANDING_EXECUTION_DISABLED")
+    r1.validate(task)
+    r1.need(task["merge_policy"] == "docs" and task["max_repairs"] == 0
+            and task["source_sha"] == control_sha, "STANDING_EXECUTION_SCOPE")
+    try:
+        issue = int(os.environ["ORDERED_ISSUE"])
+        grant_run = int(os.environ["ORDERED_GRANT_RUN"])
+        original_sha = os.environ["ORDERED_CONTROL_SHA"]
+        pin = os.environ["ORDERED_SCOPE_SHA256"]
+        token = os.environ["STANDING_READ_TOKEN"]
+    except (ValueError,KeyError):
+        raise r1.Held("STANDING_CONFIGURATION_INVALID") from None
+    r1.need(grant.positive(issue) and grant.positive(grant_run)
+            and r1.HEX40.fullmatch(original_sha) and r1.HEX64.fullmatch(pin)
+            and task["phimada_request_sha256"] == pin and bool(token),
+            "STANDING_CONFIGURATION_SCOPE_MISMATCH")
+    api,client = gh.GitHub(token),transport.GitHubAPI(token)
+    download = lambda aid: bridge.artifacts.download_artifact(aid,token)
+    # A successful dispatch may start before its response link is recorded.
+    # Wait only for the exact link, bounded, with no POST or retry of dispatch.
+    for attempt in range(7):
+        indexes = hosted.read_indexes(client,issue,pin,scope_contract.MAX_STEPS)
+        if any(k[1] == "run" and v == (r1.task_digest(task),run_id)
+               for k,v in indexes.items()):
+            break
+        if attempt == 6:
+            raise r1.Held("STANDING_ORIGINAL_RUN_LINK_UNAVAILABLE")
+        time.sleep(5)
+    try:
+        evidence = verify_active_task(client,api,task,run_id,issue=issue,
+            grant_run=grant_run,control_sha=original_sha,pin=pin,download=download,
+            verify_prior=lambda c,t,r: ordered_completed_result(c,t,r,api=api,
+                pin=pin,download=download))
+    except (transport.Held,bridge.artifacts.CloudReviewHeld) as exc:
+        raise r1.Held("STANDING_EVIDENCE_UNAVAILABLE") from None
+    r1.need(evidence.get("state") == "STANDING_TASK_EVIDENCE_CORROBORATED_NOT_AUTHORIZED"
+            and r1.HEX64.fullmatch(evidence.get("review_sha256") or ""),
+            "STANDING_EVIDENCE_INCOMPLETE")
+    return {"authorization_kind":"protected_mission_grant_v1",
+            "owner_id":r1.OWNER_ID,"run_id":run_id,"control_sha":control_sha,
+            "task_sha256":r1.task_digest(task),"github_review_sha256":evidence["review_sha256"],
+            "mission_issue":issue,"mission_grant_run":grant_run,
+            "mission_scope_sha256":pin,"mission_step_index":evidence["step_index"],
+            "mission_grant_control_sha":original_sha}
