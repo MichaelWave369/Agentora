@@ -165,3 +165,96 @@ class OrderedMissionLedger:
         return {"state": "LINKED_R1_REQUEST_ONLY", "step_index": len(history),
                 "mission_id": mission_id, "task_sha256": expected_digest,
                 "dispatch_authority": False, "merge_authority": False}
+
+    def _verify_prior_merges(self, scope, rows, download):
+        """Require fresh original R1 GitHub evidence, not just local MERGED."""
+        import fleet_r10_r1 as bridge
+        history = []
+        for i, row in enumerate(rows):
+            if row["state"] != "MERGED":
+                break
+            task = r1.parse(row["task_json"])
+            # Reconstruct the full immutable task, including budgets and TTL,
+            # at its original creation time, not from a claimed receipt.
+            original = gh.source_files(self.api, task)[task["allowed_paths"][0]]
+            expected = scope_contract.compile_next(scope,
+                pinned_digest=scope_contract.scope_digest(scope),
+                current_head=task["source_sha"], verified_prior=history,
+                original_text=original, now=r1.instant(scope["created_utc"]))
+            r1.need(r1.canonical(expected) == r1.canonical(task),
+                    "ORDERED_PRIOR_TASK_MISMATCH")
+            run_id = row["run_id"]
+            run = self.api(f"{bridge.RUNS}/{run_id}")
+            gh.run_identity(run, task, run_id, task["source_sha"])
+            r1.need(run.get("event") == row["origin"]
+                    and run.get("status") == "completed"
+                    and run.get("conclusion") == "success", "ORDERED_PRIOR_RUN_NOT_SUCCESSFUL")
+            jobs = bridge.job_records(self.api, run_id, task)
+            r1.need(all(bridge.job_passed(jobs, name) for name in bridge.JOB_NAMES),
+                    "ORDERED_PRIOR_JOBS_INCOMPLETE")
+            approved = r1.instant(jobs["owner-authorization"].get("completed_at"))
+            r1.need(r1.instant(task["created_utc"]) <= approved <
+                    r1.instant(task["expires_utc"]), "ORDERED_PRIOR_APPROVAL_EXPIRED")
+            gh.original_owner_review(self.api, task, run_id, task["source_sha"])
+            bridge.frozen_plan(self.api, download, task, run_id)
+            evidence, state, _ = bridge.independent_result(self.api, task, run_id, jobs)
+            r1.need(state == "MERGED" and all(evidence.get(key) == row[key]
+                    for key in ("pr_number", "tested_sha", "merge_sha", "ci_status")),
+                    "ORDERED_PRIOR_MERGE_NOT_CORROBORATED")
+            history.append((i, task["source_sha"], row["merge_sha"]))
+        return history
+
+    def advance_once(self, pin, observation, event_id, *, download):
+        """Admit at most one next R1 request using the existing R9 transaction.
+
+        A fresh, ingested RepoNerve event is required. This never dispatches,
+        approves or merges a task; the existing R1 approval remains mandatory.
+        A caller must invoke this method; there is no new background scheduler.
+        """
+        import fleet_r10_r1 as bridge
+        import fleet_r9_mission_control as r9
+        now = self.clock()
+        with self.control.leases._connection() as db:
+            mission, scope, rows = self._read(db, pin)
+            history, pending = self._history(scope, rows)
+        self._observe(mission, now)
+        if pending:
+            return {"state": "WAITING_FOR_EXISTING_R1", "mission_id": pending,
+                    "dispatch_authority": False, "merge_authority": False}
+        r1.need(self._verify_prior_merges(scope, rows, download) == history,
+                "ORDERED_PRIOR_HISTORY_MISMATCH")
+        head = gh.main_head(self.api)
+        index = len(history)
+        original = ""
+        if index < len(scope["steps"]):
+            path = scope["steps"][index]["edit"]["path"]
+            original = gh.source_files(self.api, {"source_sha": head, "allowed_paths": [path]})[path]
+        task = scope_contract.compile_next(scope, pinned_digest=pin,
+            current_head=head, verified_prior=history, original_text=original, now=now)
+        if task is None:
+            return {"state": "ALL_ORDERED_R1_MERGES_CORROBORATED",
+                    "dispatch_authority": False, "merge_authority": False,
+                    "verified_complete": False}
+        # Recheck source and grant immediately before entering the existing
+        # local writer transaction. Remote revocation cannot be atomic with it.
+        self._observe(mission, self.clock())
+        r1.need(gh.main_head(self.api) == head, "MISSION_SOURCE_DRIFT")
+        r1.validate(task, now=self.clock())
+        task_sha = r1.task_digest(task)
+        snapshot = [dict(row) for row in rows]
+
+        def link(db, mission_id):
+            current, _, current_rows = self._read(db, pin)
+            r1.need(dict(current) == dict(mission)
+                    and [dict(row) for row in current_rows] == snapshot,
+                    "ORDERED_CONCURRENT_ADVANCE")
+            db.execute("""INSERT INTO r10_ordered_steps
+                (scope_sha256,step_index,mission_id,task_sha256) VALUES (?,?,?,?)""",
+                (pin,index,mission_id,task_sha))
+
+        result = self.control.enqueue_observed(observation, event_id,
+            bridge.held_intake(task), confirmation=r9.CONFIRM,
+            now=self.clock(), r1_task=task, _admission_hook=link)
+        return {**result, "ordered_step_index": index,
+                "task_sha256": task_sha, "dispatch_authority": False,
+                "merge_authority": False}
