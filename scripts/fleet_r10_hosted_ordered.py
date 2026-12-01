@@ -11,6 +11,7 @@ import re
 import sys
 
 import autonomous_mission_grant as grant
+import autonomous_mission_authority as authority
 import autonomous_mission_scope as scope_contract
 import autonomous_turn_contract as r1
 import autonomous_turn_github as gh
@@ -62,6 +63,8 @@ def advance(client, api, *, issue, run_id, control_sha, pin, enabled=False,
         return scope
 
     scope = recheck()
+    authority.grant_provenance(api,scope,run_id,control_sha,
+        download=lambda aid: bridge.artifacts.download_artifact(aid,client.token))
     indexes = read_indexes(client, issue, pin, len(scope["steps"]))
     history = []
     head = scope["initial_source_sha"]
