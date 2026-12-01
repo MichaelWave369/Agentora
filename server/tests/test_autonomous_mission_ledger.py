@@ -176,3 +176,46 @@ class OrderedLedgerTest(unittest.TestCase):
             readback.assert_called_once()
         with self.control.leases._connection() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM r10_ordered_steps").fetchone()[0],1)
+
+    def test_watcher_admits_once_and_waits_without_dispatch(self):
+        import fleet_r10_r1 as bridge
+        obs = self.use_real_registry()
+        lane = bridge.TurnLane(self.control,self.api,clock=lambda:NOW)
+        with patch.object(lane,"snapshot",return_value={}), patch.object(lane,"dispatch") as dispatch:
+            result,_ = bridge.ordered_cycle(lane,self.ledger,self.pin,
+                collect=lambda:obs,download=lambda _:b"")
+            self.assertEqual(result["ordered_step_index"],0)
+            waiting,_ = bridge.ordered_cycle(lane,self.ledger,self.pin,
+                collect=lambda:self.fail("pending must not scan"),download=lambda _:b"")
+            self.assertEqual(waiting["state"],"WAITING_FOR_EXISTING_R1")
+            dispatch.assert_not_called()
+        with self.control.leases._connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM r10_r1_turns").fetchone()[0],1)
+
+    def test_revocation_guard_prevents_post(self):
+        import fleet_r10_r1 as bridge
+        obs = self.use_real_registry()
+        result = self.ledger.advance_once(self.pin,obs,42,download=lambda _:b"")
+        lane = bridge.TurnLane(self.control,self.api,clock=lambda:NOW)
+        self.verify.side_effect = r1.Held("GRANT_REVOKED")
+        with patch.object(gh,"identity"),patch.object(gh,"owner_environment"),patch.object(gh,"rules"):
+            lane.dispatch(lane.row(result["mission_id"]),
+                lambda:{"id":r1.OWNER_ID,"type":"User"},
+                lambda _:self.fail("revoked mission must not dispatch"))
+        row = lane.row(result["mission_id"])
+        self.assertEqual(row["state"],"HELD")
+        self.assertEqual(row["reason"],"GRANT_REVOKED")
+        self.assertIsNone(row["origin"])
+
+    def test_waiting_for_event_does_not_dispatch_unrelated_request(self):
+        import fleet_r10_r1 as bridge
+        obs = self.use_real_registry()
+        obs["recent_events"] = []
+        obs["source_scan_id"] = 2
+        lane = bridge.TurnLane(self.control,self.api,clock=lambda:NOW)
+        with patch.object(lane,"row",return_value={"mission_id":"unrelated"}), patch.object(lane,"tick",return_value={}) as tick:
+            outcome,_ = bridge.ordered_cycle(lane,self.ledger,self.pin,
+                collect=lambda:obs,download=lambda _:b"",
+                authenticate=lambda:{},submit=lambda _:self.fail("unrelated dispatch"))
+            self.assertEqual(outcome["state"],"WAITING_FOR_UNUSED_REPONERVE_EVENT")
+            self.assertIsNone(tick.call_args.kwargs["submit"])

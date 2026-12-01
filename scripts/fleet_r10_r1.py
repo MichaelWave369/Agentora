@@ -23,6 +23,7 @@ from urllib.request import Request, build_opener
 import zipfile
 
 import autonomous_turn as turn
+import autonomous_mission_ledger as ordered
 import autonomous_turn_contract as contract
 import autonomous_turn_github as github
 import fleet_r04_leases as leases
@@ -308,6 +309,34 @@ class TurnLane:
                         db=db, origin=origin,
                         recovery_due_ms=int(self.clock().timestamp() * 1000) + RECOVERY_DELAY_MS)
 
+    def ordered_dispatch_guard(self, row):
+        """Re-read a linked scope before POST; ordinary R1 tasks are unchanged."""
+        task = self.task(row)
+        with self.control.leases._connection() as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                          "AND name='r10_ordered_missions'").fetchone() is None:
+                return
+            matches = db.execute("""SELECT g.*,s.mission_id AS linked_id,
+                s.task_sha256 AS linked_digest FROM r10_ordered_missions g
+                LEFT JOIN r10_ordered_steps s ON s.scope_sha256=g.scope_sha256
+                    AND s.mission_id=?
+                WHERE g.scope_sha256=? OR s.mission_id IS NOT NULL""",
+                (row["mission_id"],task["phimada_request_sha256"])).fetchall()
+            if not matches:
+                return
+            need(len(matches) == 1, "ORDERED_GRANT_LINK_AMBIGUOUS")
+            match = matches[0]
+            need(match["linked_id"] == row["mission_id"] and
+                 match["scope_sha256"] == task["phimada_request_sha256"] and
+                 match["linked_digest"] == contract.task_digest(task),
+                 "ORDERED_GRANT_LINK_REQUIRED")
+            _, scope, rows = ordered.OrderedMissionLedger._read(db,match["scope_sha256"])
+            _, pending = ordered.OrderedMissionLedger._history(scope, rows)
+            need(pending == row["mission_id"], "ORDERED_STEP_NOT_CURRENT")
+        ordered.grant.verify_grant(self.api,issue_number=match["issue_number"],
+            run_id=match["grant_run"],control_sha=match["control_sha"],
+            expected_digest=match["scope_sha256"],now=self.clock())
+
     def dispatch(self, row, authenticate, submit):
         need(row["state"] == "REQUESTED" and row["origin"] is None, "R1_SUBMISSION_ALREADY_FENCED")
         task = self.task(row)
@@ -320,11 +349,18 @@ class TurnLane:
             github.owner_environment(self.api)
             github.rules(self.api)
             need(github.main_head(self.api) == task["source_sha"], "SOURCE_DRIFT")
+            self.ordered_dispatch_guard(row)
         except contract.Held as exc:
             self.update(row, "HELD", str(exc))
             return
         self.reserve(row, "workflow_dispatch")
         fenced = self.row(row["mission_id"])
+        try:
+            self.ordered_dispatch_guard(fenced)
+        except contract.Held as exc:
+            # Retain the fence; no remote request was made.
+            self.update(fenced, "HELD", str(exc))
+            return
         try:
             response = submit({"ref": "main", "inputs": {"task_json": row["task_json"]}})
             need(isinstance(response, dict), "R1_DISPATCH_RUN_ID_UNAVAILABLE")
@@ -475,6 +511,34 @@ class TurnLane:
         return self.snapshot()
 
 
+def ordered_cycle(lane, ledger, pin, *, collect, download, authenticate=None, submit=None):
+    """Advance one registered mission using the existing R10 tick."""
+    with lane.control.leases._connection() as db:
+        mission, scope, rows = ledger._read(db,pin)
+        history,pending = ledger._history(scope,rows)
+        used = {r[0] for r in db.execute("SELECT source_event_id FROM r10_event_links")}
+    if pending:
+        outcome = {"state":"WAITING_FOR_EXISTING_R1","mission_id":pending}
+    elif len(history) == len(scope["steps"]):
+        outcome = ledger.advance_once(pin,None,None,download=download)
+    else:
+        observation = collect()
+        lane.control.registry.ingest(observation,now=lane.clock())
+        candidates = [e["id"] for e in observation["recent_events"]
+            if e["github_id"] == contract.REPO_ID and e["full_name"] == contract.REPO
+            and e["event_type"] in r9.R10_EVENT_KINDS and e["id"] not in used]
+        if not candidates:
+            ledger._observe(mission,lane.clock())
+            outcome = {"state":"WAITING_FOR_UNUSED_REPONERVE_EVENT"}
+        else:
+            outcome = ledger.advance_once(pin,observation,max(candidates),download=download)
+    current = lane.row()
+    scoped = current is not None and current["mission_id"] == outcome.get("mission_id")
+    snapshot = lane.tick(authenticate=authenticate if scoped else None,
+                         submit=submit if scoped else None,download=download)
+    return outcome,snapshot
+
+
 def watch(tick, *, interval, cycles=None, sleep=time.sleep):
     """Poll the existing lane serially using one bounded interval."""
     need(type(interval) is int and MIN_INTERVAL <= interval <= 3600,
@@ -519,11 +583,18 @@ def main(argv=None):
     tick = sub.add_parser("tick")
     tick.add_argument("--dispatch", action="store_true")
     tick.add_argument("--snapshot", type=Path)
+    tick.add_argument("--ordered-scope", help="Registered ordered mission SHA-256")
     scheduler = sub.add_parser("watch")
     scheduler.add_argument("--dispatch", action="store_true")
     scheduler.add_argument("--snapshot", type=Path)
+    scheduler.add_argument("--ordered-scope", help="Registered ordered mission SHA-256")
     scheduler.add_argument("--interval-seconds", type=int, default=MIN_INTERVAL)
     scheduler.add_argument("--cycles", type=int)
+    register = sub.add_parser("register-ordered")
+    register.add_argument("--issue",type=int,required=True)
+    register.add_argument("--grant-run",type=int,required=True)
+    register.add_argument("--control-sha",required=True)
+    register.add_argument("--scope",type=Path,required=True)
     attach = sub.add_parser("attach")
     attach.add_argument("--mission-id", required=True)
     attach.add_argument("--run-id", type=int, required=True)
@@ -546,7 +617,16 @@ def main(argv=None):
             need(bool(read_token), "AGENTORA_R1_READ_TOKEN_REQUIRED")
         lane = TurnLane(r9.MissionControl(r9.StewardRegistry(args.steward_db.expanduser()),
                         leases.LeaseLedger(args.lease_db.expanduser())), github.GitHub(read_token))
-        if args.action == "enqueue":
+        if args.action == "register-ordered":
+            ledger = ordered.OrderedMissionLedger(lane.control,lane.api,clock=lane.clock)
+            path = args.scope
+            need(path.is_file() and not path.is_symlink() and
+                 0 < path.stat().st_size <= contract.MAX_JSON,"ORDERED_SCOPE_FILE_UNSAFE")
+            pin = ledger.register(contract.parse(path.read_bytes()),issue_number=args.issue,
+                                  grant_run=args.grant_run,control_sha=args.control_sha)
+            output_json({"scope_sha256":pin,"state":"REGISTERED_REVIEW_ONLY",
+                         "dispatch_authority":False,"merge_authority":False})
+        elif args.action == "enqueue":
             if args.observations:
                 path = args.observations
                 need(path.is_file() and not path.is_symlink() and
@@ -567,11 +647,23 @@ def main(argv=None):
             lane.retry_preflight(lane.row(args.mission_id))
             output_json(lane.snapshot())
         elif args.action in ("tick", "watch"):
+            ledger = None
+            if args.ordered_scope is not None:
+                need(contract.HEX64.fullmatch(args.ordered_scope) is not None,
+                     "ORDERED_SCOPE_DIGEST_INVALID")
+                need(bool(read_token), "AGENTORA_R1_READ_TOKEN_REQUIRED")
+                ledger = ordered.OrderedMissionLedger(lane.control,lane.api,clock=lane.clock)
             def step():
-                snapshot = lane.tick(
-                    authenticate=(lambda: github_request(write_token, "/user")) if args.dispatch else None,
-                    submit=(lambda payload: github_request(write_token, DISPATCH, payload)) if args.dispatch else None,
-                    download=lambda aid: artifacts.download_artifact(aid, read_token))
+                authenticate = (lambda: github_request(write_token, "/user")) if args.dispatch else None
+                submit = (lambda payload: github_request(write_token, DISPATCH, payload)) if args.dispatch else None
+                download = lambda aid: artifacts.download_artifact(aid, read_token)
+                if ledger is not None:
+                    outcome,snapshot = ordered_cycle(lane,ledger,args.ordered_scope,
+                        collect=collect_public_observations,download=download,
+                        authenticate=authenticate,submit=submit)
+                    print("ORDERED_MISSION "+outcome["state"],file=sys.stderr,flush=True)
+                else:
+                    snapshot = lane.tick(authenticate=authenticate,submit=submit,download=download)
                 if args.snapshot is not None or args.action == "tick":
                     output_json(snapshot, args.snapshot)
             if args.action == "watch":
