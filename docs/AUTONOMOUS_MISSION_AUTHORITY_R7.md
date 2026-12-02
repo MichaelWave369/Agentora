@@ -12,10 +12,7 @@ first-attempt hosted R1 run, and checks its frozen plan artifact and current
 main. A second live grant/index read checks for drift. This is a read-only
 evidence component, not a transferable grant or a new authorization policy.
 
-The existing R1 protected owner review, publisher and merge gate remain
-unchanged. The verifier must be integrated into each trusted privileged stage
-in a separately reviewed opt-in execution path before one approval can
-actually cover multiple turns. The current task run link may arrive after the
+R7 leaves the existing R1 protected owner review, publisher and merge gate unchanged. R8 integrates the verifier into a separate opt-in execution path; live multi-turn qualification remains required. The current task run link may arrive after the
 plan job starts; do not weaken verification or retry dispatch to resolve it.
 Missing or expired artifacts, API visibility, grant changes or ambiguous
 indexes cause holds. GitHub comments are not immutable storage and revocation
