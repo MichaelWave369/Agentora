@@ -27,7 +27,7 @@ Unrelated main changes, expired or revoked grants, ambiguous indexes, missing
 evidence and incomplete comments hold. The operator should remove the issue
 variable to restore the ordinary hosted scan.
 
-Individual R1 protected owner reviews still apply. This PR does not change
+The R6 baseline requires individual R1 protected owner reviews. R8 adds a separate opt-in standing-grant lane. R6 does not change
 publisher or merge authority, permit model-written patches, or bypass branch
 protection. GitHub comments are mutable by administrators; they are not an
 immutable ledger, and remote revocation cannot atomically cancel a POST.
