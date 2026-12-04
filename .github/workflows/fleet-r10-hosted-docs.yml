@@ -11,6 +11,10 @@ on:
         description: "Read-only ordered mission diagnostic (no dispatch or writes)"
         type: boolean
         default: false
+      continuous_ordered:
+        description: "Owner-only bounded three-step standing mission session"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,15 +29,27 @@ concurrency:
 
 jobs:
   hosted-docs:
-    if: github.repository == 'MichaelWave369/Agentora' && github.ref == 'refs/heads/main' && inputs.diagnostic_only != true
+    if: github.repository == 'MichaelWave369/Agentora' && github.ref == 'refs/heads/main' && inputs.diagnostic_only != true && (inputs.continuous_ordered == true || vars.AGENTORA_ORDERED_MANUAL_SESSION_ONLY != 'true' || vars.AGENTORA_ORDERED_MISSION_ISSUE == '')
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: ${{ inputs.continuous_ordered == true && 55 || 10 }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Supervise one bounded standing mission session
+        if: inputs.continuous_ordered == true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ORDERED_ISSUE: ${{ vars.AGENTORA_ORDERED_MISSION_ISSUE }}
+          ORDERED_GRANT_RUN: ${{ vars.AGENTORA_ORDERED_MISSION_GRANT_RUN }}
+          ORDERED_CONTROL_SHA: ${{ vars.AGENTORA_ORDERED_MISSION_CONTROL_SHA }}
+          ORDERED_SCOPE_SHA256: ${{ vars.AGENTORA_ORDERED_MISSION_SCOPE_SHA256 }}
+          ORDERED_ENABLED: ${{ vars.AGENTORA_ORDERED_MISSION_ENABLED }}
+          ORDERED_STANDING_ENABLED: ${{ vars.AGENTORA_ORDERED_STANDING_ENABLED }}
+          ORDERED_MANUAL_SESSION_ONLY: ${{ vars.AGENTORA_ORDERED_MANUAL_SESSION_ONLY }}
+        run: PYTHONPATH=scripts:server python3 scripts/fleet_r10_ordered_session.py
       - name: Advance a registered ordered mission
-        if: vars.AGENTORA_ORDERED_MISSION_ISSUE != ''
+        if: inputs.continuous_ordered != true && vars.AGENTORA_ORDERED_MISSION_ISSUE != ''
         env:
           GITHUB_TOKEN: ${{ github.token }}
           ORDERED_ISSUE: ${{ vars.AGENTORA_ORDERED_MISSION_ISSUE }}
@@ -44,7 +60,7 @@ jobs:
           ORDERED_STANDING_ENABLED: ${{ vars.AGENTORA_ORDERED_STANDING_ENABLED }}
         run: PYTHONPATH=scripts:server python3 scripts/fleet_r10_hosted_ordered.py
       - name: Scan owner-authored public R10 docs requests
-        if: vars.AGENTORA_ORDERED_MISSION_ISSUE == ''
+        if: inputs.continuous_ordered != true && vars.AGENTORA_ORDERED_MISSION_ISSUE == ''
         env:
           GITHUB_TOKEN: ${{ github.token }}
           R10_HOSTED_ENABLED: ${{ vars.AGENTORA_R10_HOSTED_ENABLED }}
@@ -59,7 +75,7 @@ jobs:
           fi
 
       - name: Independently reconcile completed hosted R1 turns
-        if: vars.AGENTORA_ORDERED_MISSION_ISSUE == ''
+        if: inputs.continuous_ordered != true && vars.AGENTORA_ORDERED_MISSION_ISSUE == ''
         env:
           GITHUB_TOKEN: ${{ github.token }}
           R10_CLOSE_VERIFIED: ${{ vars.AGENTORA_R10_HOSTED_RECONCILE_CLOSE }}
@@ -73,7 +89,7 @@ jobs:
           fi
 
   ordered-diagnostic:
-    if: github.repository == 'MichaelWave369/Agentora' && github.event_name == 'workflow_dispatch' && github.actor_id == '247459237' && inputs.diagnostic_only == true
+    if: github.repository == 'MichaelWave369/Agentora' && github.event_name == 'workflow_dispatch' && github.actor_id == '247459237' && inputs.diagnostic_only == true && inputs.continuous_ordered != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
